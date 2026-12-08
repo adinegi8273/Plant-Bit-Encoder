@@ -19,7 +19,6 @@ from src.video_generator import (
     generate_single_leaf_test_images,
 )
 
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Encode text into rotating plant leaves.")
     parser.add_argument("text", nargs="?", default="HELLO", help="The text string to encode into the plant animation.")

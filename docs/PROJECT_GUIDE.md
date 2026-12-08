@@ -2,7 +2,8 @@
 
 ## 1. What the project does
 
-This prototype encodes text in a short animation of a 2D plant illustration:
+This prototype encrypts text and encodes the encrypted bytes as movement in a
+2D plant video:
 
 ```text
 text
@@ -15,337 +16,274 @@ text
   -> lossless video
 ```
 
-There are exactly eight leaves. Each leaf represents one bit, so all eight
-leaves together represent one byte in a frame state. A bit is shown by the
-direction of that leaf's small rotation.
+The eight leaves represent one byte at a time. The encoder writes one byte
+state per second at 24 FPS. A separate decoder samples the stable frames,
+classifies the leaf directions, rebuilds the payload, and decrypts it.
 
-This is image processing and 2D affine geometry. It does not use Blender, 3D
-models, physical simulation, or machine learning.
+## 2. Technologies
 
-## 2. Technologies used
+- **Python** runs the command-line programs and connects the workflow.
+- **OpenCV (`opencv-python`)** reads and writes video, loads PNGs, and performs
+  affine image transforms.
+- **NumPy** handles image arrays, alpha blending, median sampling, and template
+  error calculations.
+- **cryptography** supplies AES-256-GCM encryption and authentication.
+- **FFV1 in AVI** stores the video losslessly so the small leaf tilts are
+  preserved.
 
-- **Python** runs the program and connects the steps.
-- **OpenCV (`opencv-python`)** loads PNG layers, rotates them with affine
-  transforms, composites images, and writes video.
-- **NumPy** performs pixel and alpha-channel calculations.
-- **cryptography** provides authenticated AES-256-GCM encryption.
-- **FFV1** is the lossless video codec used inside an AVI container. Lossless
-  frames preserve the small angles more faithfully than typical MP4 compression.
-
-Install the dependencies from the project root:
+Install dependencies from the project root:
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-`requirements.txt` contains `opencv-python`, `numpy`, and `cryptography`.
+## 3. Plant layers and rendering
 
-## 3. Why the project uses separate image layers
-
-The earlier renderer tried to select green pixels from a flattened plant image,
-erase them, fill the erased areas with inpainting, and paste rotated pixels back.
-Because each leaf touches its stalk, the selection could include part of the
-stalk. Erasing and filling that area caused the visible cuts and gaps.
-
-The current renderer does not cut anything out of a flattened image. It builds
-each frame from the prepared artwork:
-
-1. Draw the transparent stem-and-stalk layer as the fixed background.
-2. Rotate each transparent leaf layer around its attachment pivot.
-3. Alpha-composite the rotated leaves over the stem.
-4. Place the result on white.
-
-The stem/stalk pixels come directly from the supplied stem layer and are never
-rotated, erased, or inpainted. Each leaf is transformed from its supplied layer
-for every frame; a previous frame is never used as the next frame's source.
-
-## 4. Plant layer files
-
-All required source layers are in `plant_layers/`:
+The renderer uses `plant_layers/`:
 
 ```text
 plant_layers/
     stem.png
     leaves.json
     leaf_1_top_left.png
-    leaf_2_top_right.png
-    leaf_3_mid_left.png
-    leaf_4_mid_right.png
-    leaf_5_low_left.png
-    leaf_6_low_right.png
-    leaf_7_bottom_left.png
-    leaf_8_bottom_right.png
+    ... seven more transparent leaf PNGs
 ```
 
-Each PNG is a four-channel BGRA image with transparency and uses the same source
-canvas dimensions. `stem.png` contains the main stem and all stalks, without the
-leaf blades. Each leaf PNG contains one leaf on a transparent background.
+`stem.png` contains the fixed stem and stalks. Each leaf PNG contains a
+transparent leaf on the same canvas. `leaves.json` provides each leaf's ID,
+filename, and pivot, which is the attachment point where the leaf meets its
+stalk. `src/leaf_selector.py` loads and validates the artwork and metadata.
 
-`leaves.json` supplies each leaf's ID, name, image filename, and pivot:
+`src/leaf_transform.py` prepares the plant layers, rotates each leaf around
+its pivot, and alpha-composites the result over the stationary stem. It uses
+premultiplied alpha while transforming so transparent edges do not develop
+dark halos. It does not erase the finished image or use segmentation or
+inpainting.
 
-```json
-{
-  "id": 1,
-  "name": "top_left",
-  "file": "leaf_1_top_left.png",
-  "pivot": [540.0, 195.0]
-}
-```
+The same renderer is reused by the decoder to generate the expected
+counter-clockwise and clockwise images. This keeps the decoder's templates
+consistent with the encoder's geometry, pivots, padding, and transforms.
 
-The pivot coordinates are pixel positions measured from the top-left corner of
-the original layer canvas. The pivot is the point where the leaf meets its
-stalk. The loader checks that there are eight unique IDs, valid four-channel
-images of matching dimensions, and pivots that lie within the canvas.
+## 4. Bit order and leaf directions
 
-The renderer uses these supplied files as inputs; it does not modify them.
-When using another illustration, prepare equivalent transparent layers and
-metadata first. Do not change the supplied assets unless you intend to change
-the plant artwork or pivots.
+Encrypted bytes are read most-significant bit first:
 
-## 5. Bit order and movement direction
-
-The encrypted payload is read a byte at a time, with bits in most-significant-
-bit-first order. Within a byte:
-
-| Bit position | Leaf |
+| Bit in a byte | Leaf |
 | --- | --- |
-| 1st bit (most significant) | Leaf 1 |
-| 2nd bit | Leaf 2 |
-| 3rd bit | Leaf 3 |
-| 4th bit | Leaf 4 |
-| 5th bit | Leaf 5 |
-| 6th bit | Leaf 6 |
-| 7th bit | Leaf 7 |
-| 8th bit (least significant) | Leaf 8 |
+| First (most significant) | Leaf 1 |
+| Second | Leaf 2 |
+| Third | Leaf 3 |
+| Fourth | Leaf 4 |
+| Fifth | Leaf 5 |
+| Sixth | Leaf 6 |
+| Seventh | Leaf 7 |
+| Eighth (least significant) | Leaf 8 |
 
-The project uses OpenCV's `getRotationMatrix2D`. In OpenCV, a positive angle is
-counter-clockwise and a negative angle is clockwise:
+`config/settings.py` sets `LEAF_TILT_DEGREES = 8`. With OpenCV's rotation
+convention, a positive angle is counter-clockwise and a negative angle is
+clockwise:
 
-- **Bit 0:** counter-clockwise by `LEAF_TILT_DEGREES`.
-- **Bit 1:** clockwise by `LEAF_TILT_DEGREES`.
+- **Bit 0:** counter-clockwise by 8 degrees.
+- **Bit 1:** clockwise by 8 degrees.
 
-The single angle is `LEAF_TILT_DEGREES = 8` in `config/settings.py`. Keeping it
-at 8 degrees helps avoid overlap between nearby leaves.
+## 5. Running the encoder
 
-## 6. What happens when the program runs
-
-Run with text in quotation marks:
+From the project directory, enter text in quotes:
 
 ```powershell
 python src/main.py "HELLO"
 ```
 
-The steps are:
+If no text is supplied, the program uses `HELLO`. It:
 
-1. **Read the input text.** The command-line text is converted to UTF-8. If no
-   text is provided, the default is `HELLO`.
-2. **Load the plant artwork.** `src/leaf_selector.py` loads the stem image,
-   eight leaf images, and pivots from `plant_layers/`.
-3. **Prepare a padded canvas.** A white margin is added around the source
-   artwork so rotating leaf tips are less likely to be cropped. The margin is
-   `CANVAS_MARGIN = 32` pixels on each side before tight output bounds are
-   calculated.
-4. **Make visual test images.** The program saves a neutral pivot diagram,
-   single-leaf previews, per-leaf previews, and previews with all leaves tilted
-   in each direction.
-5. **Encrypt the text.** `src/encoder.py` creates a random 256-bit key and a
-   fresh 12-byte nonce, then encrypts the UTF-8 text with AES-GCM.
-6. **Save the encryption material.** `output/encryption_key.bin` contains the
-   raw key. `output/encrypted_payload.bin` contains the nonce followed by the
-   AES-GCM ciphertext and authentication tag.
-7. **Make bytes into groups of eight bits.** Each byte in that payload becomes
-   one animation state. No bit padding is needed because payloads are whole
-   bytes.
-8. **Render the video.** `src/leaf_transform.py` rotates all eight leaf layers
-   to the target directions and composites them over the stationary stem.
-   `src/video_generator.py` creates the transitions and writes FFV1 video.
+1. Loads and validates the stem, leaf layers, and pivots.
+2. Writes visual preview images for the plant and leaf directions.
+3. Encrypts the UTF-8 text with a new random AES-256 key and 12-byte nonce.
+4. Saves the key and nonce-prefixed encrypted payload in `output/`.
+5. Converts every payload byte into eight MSB-first leaf bits.
+6. Renders and writes the video as FFV1 in an AVI container.
 
-### Repeated bit values still produce movement
+There are 24 video frames per byte. For the first byte, 16 frames move from
+neutral to the encoded position and the final 8 frames hold the encoded
+position. For every later byte, 8 frames return to neutral, 8 frames move to
+the new position, and the final 8 frames hold that position. The decoder
+samples only those final hold frames; it does not sample the movement.
 
-The stored leaf position represents the bit, not whether it changed from the
-previous byte. If the same leaf has the same bit in consecutive bytes, simply
-changing directly from one state to the next would leave that leaf stationary.
-To make every byte boundary visible, the animation smoothly returns all leaves
-to neutral and then moves them to the next byte's directions. The held
-directions represent the current byte.
+For `N` UTF-8 plaintext bytes, AES-GCM adds 12 nonce bytes and a 16-byte tag.
+The payload therefore has `N + 28` byte states, and the video lasts `N + 28`
+seconds. For example, `HELLO` produces 33 states and a 33-second video.
+Visible character count can differ from UTF-8 byte count for non-ASCII text.
 
-The video uses 24 frames per second. The settings are eight frames for the
-transition, eight for reset between states, and eight for holding the state.
-Together, they make 24 frames (one second) per byte. For the first byte, there
-is no previous state to reset, so the available transition uses 16 frames and
-the hold uses eight frames. Later bytes use eight reset frames, eight movement
-frames, and eight hold frames.
+## 6. Encryption format and key warning
 
-## 7. Encryption details and important key warning
-
-AES-GCM adds a 16-byte authentication tag to the encrypted text. The saved
-payload is laid out as:
+The saved encrypted payload has this format:
 
 ```text
 12-byte nonce | ciphertext | 16-byte authentication tag
 ```
 
-If the original text contains `N` UTF-8 bytes, the payload therefore contains
-`N + 28` bytes: 12 nonce bytes, `N` encrypted bytes, and 16 tag bytes. The video
-represents every payload byte, including the nonce and tag, so its duration is
-`N + 28` seconds.
+`output/encryption_key.bin` contains the raw 32-byte AES-256 key.
+`output/encrypted_payload.bin` contains the nonce, ciphertext, and tag.
 
-**Keep the key private.** The key is saved separately so the output can be
-decrypted for this prototype. Anyone who obtains both the video/payload and
-`encryption_key.bin` can recover the message. Each run generates a new random
-key and overwrites the previous key and payload files. Keep copies together if
-you need to decode that run, and do not share the key with the video when
-confidentiality matters.
+**Keep the key private.** Anyone with both the key and the video or payload
+can recover the message. Each encoder run creates a new key and overwrites the
+previous output key and payload. The decoder does not alter the encryption
+format.
 
-The project currently encodes data; it does not include a video decoder or a
-command that decrypts the extracted payload.
+## 7. Decoding the video
 
-## 8. Video format, size, and generation-time estimate
+Encoding and decoding are separate commands. After running the encoder, run
+the decoder from the project folder to decode the video that is already saved
+at the default path:
 
-The output is `output/encoded_plant.avi`, using FFV1 lossless compression at
-24 FPS. The current generated canvas is 568 × 656 pixels. Exact file size
-depends on the layer artwork and output length; the test run for `HELLO`
-produced a 33-second, 792-frame video of about 74 MB. Lossless video is much
-larger than an ordinary compressed MP4. Some media players may not support
-FFV1/AVI; use a player that supports FFV1 or convert a copy for casual viewing.
-Keep the original AVI for image measurement/decoding.
-
-### Duration for a line of text
-
-For a line containing `N` UTF-8 bytes:
-
-```text
-video duration in seconds = N + 28
+```powershell
+python src/decode.py
 ```
 
-For example, `HELLO` contains 5 UTF-8 bytes and produces 33 encrypted-byte
-states, so the video is 33 seconds long. An 80-character ASCII line has 80
-UTF-8 bytes and produces about 108 seconds (1 minute 48 seconds) of video.
-Characters outside ASCII can take more than one UTF-8 byte, so count encoded
-bytes rather than visible characters.
+By default, this reads `output\encoded_plant.avi` and
+`output\encryption_key.bin`; it does not start the encoder or create another
+video. It prints the recovered text and saves the recovered payload to
+`output\decoded_payload.bin`.
 
-### Approximate time to generate
+To decode a different video, specify its path and the exact key that was used
+to encode it:
 
-On the development machine, a complete run for `HELLO` took about **156
-seconds** and produced a 33-second video. The measured time includes loading
-the assets, creating the preview images, encrypting, rendering, and writing
-the AVI. That works out to roughly **4.7 seconds of processing per encrypted
-byte/state** for this test.
+```powershell
+python src/decode.py --video "output\saved-video.avi" --key "output\saved-video-key.bin"
+```
 
-As a rough estimate on the same machine:
+Optional arguments let you select the reference payload and recovered-payload
+output:
 
-- `HELLO`: about 2.5–3 minutes for the full run.
-- An 80-byte ASCII line: around 8–9 minutes for the full run.
+```powershell
+python src/decode.py `
+  --video output/encoded_plant.avi `
+  --key output/encryption_key.bin `
+  --payload output/encrypted_payload.bin `
+  --output output/decoded_payload.bin
+```
 
-These are estimates, not guarantees. Computer speed, disk speed, image size,
-and OpenCV build affect the time. The animation itself always plays at one
-second per encrypted byte; generation takes longer than playback. The test
-images also add some work to each run.
+The decoder reads the selected video and matching key; it does not need the original text or
+`encrypted_payload.bin`. If the reference payload exists, the command compares
+it with the recovered bytes and reports whether they match. It saves recovered
+payload bytes to `output/decoded_payload.bin`, authenticates and decrypts
+them, then prints the UTF-8 plaintext.
 
-The FFV1 AVI is intentionally large: the measured 74 MB for 33 seconds is
-roughly 2.2 MB per video second. File size varies with the image and codec
-implementation.
+The encoder's default run replaces `output\encoded_plant.avi` and
+`output\encryption_key.bin`. Keep a video's matching key if you plan to decode
+that video after encoding something else.
 
-## 9. Files and responsibilities
+### Decoder steps
+
+1. **Validate video timing.** `src/video_reader.py` opens the video and checks
+   that its FPS matches the encoder, its frame count is a multiple of 24, and
+   it contains at least 28 byte states (enough for the nonce and GCM tag).
+2. **Sample stable frames.** For each one-second block, the reader takes only
+   the last `HOLD_FRAMES` frames (8 by default). A per-pixel median combines
+   those frames, reducing isolated noise without mixing in transition frames.
+3. **Prepare templates once.** `src/leaf_classifier.py` uses the existing
+   `load_plant_layers()` and `prepare_plant_renderer()` functions. It renders
+   the two expected directions for each leaf once, using the existing
+   `render_plant_frame()` geometry and transform code. The templates and
+   comparison masks are cached in the classifier for the whole decode run.
+4. **Classify leaves independently.** At the configured 8-degree tilt, the
+   leaf silhouettes do not overlap. For each leaf, the classifier compares
+   the observed pixels in the union of the two rotated leaf masks against both
+   templates. The lower mean squared error determines the bit. It calculates
+   a confidence score and logs a warning if the two matches are too close.
+5. **Rebuild the payload.** `src/decoder.py` converts the eight recovered bits
+   back into each byte in MSB-first order, then joins the bytes.
+6. **Authenticate and decrypt.** The first 12 bytes are the nonce; the rest
+   contains ciphertext and the 16-byte GCM tag. AES-GCM verifies the tag
+   before returning plaintext. A wrong key or corrupted video produces a
+   clear authentication error rather than a traceback.
+7. **Print and save results.** The command prints the decoded UTF-8 text and
+   writes the recovered nonce-prefixed payload to `output/decoded_payload.bin`.
+
+The current FFV1 AVI writer rounds odd frame dimensions down to even values
+(the renderer canvas is 569 × 657, while the AVI is 568 × 656). The classifier
+accounts for this one-pixel codec crop without resizing or shifting its
+templates.
+
+## 8. Source files and responsibilities
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.py` | Coordinates asset loading, test-image generation, encryption, bit grouping, and video writing |
-| `src/leaf_selector.py` | Loads and validates transparent layer PNGs and pivot metadata; does not segment the plant |
-| `src/leaf_transform.py` | Prepares alpha layers, rotates each leaf around its pivot, and composites a frame |
+| `src/main.py` | Coordinates plant loading, preview creation, encryption, byte grouping, and video generation |
 | `src/encoder.py` | Encrypts text, converts bytes to bits, groups bits, and maps bits to angles |
-| `src/video_generator.py` | Creates visual previews and the per-byte transition/hold video |
-| `config/settings.py` | Stores paths, tilt angle, white margin, frame timing, and codec |
-| `plant_layers/` | Original stem, leaf layers, and JSON pivots |
-| `tests/test_layer_composition.py` | Exhaustively checks all 256 byte states |
+| `src/leaf_selector.py` | Loads and validates the transparent plant layers and JSON pivots |
+| `src/leaf_transform.py` | Prepares layers, renders plant frames, and renders single-leaf decoder hypotheses |
+| `src/video_generator.py` | Creates previews and the per-byte transition/hold video |
+| `src/video_reader.py` | Validates video timing and yields median-combined stable state frames |
+| `src/leaf_classifier.py` | Caches direction templates, classifies each leaf, and reports low confidence |
+| `src/decoder.py` | Pure bit-to-byte conversion, payload splitting, AES-GCM decryption, and UTF-8 decoding |
+| `src/decode.py` | Parses decoder command-line arguments and coordinates reading, classification, and decryption |
+| `config/settings.py` | Stores paths, timing, leaf angle, AES sizes, and confidence threshold |
+| `tests/test_layer_composition.py` | Tests the layer renderer across all 256 byte states |
+| `tests/test_decoder.py` | Tests bit conversion, payload/authentication, templates, noise, and video round trips |
 
-The original `input/plant.png` remains in the project for reference but is not
-used by the layered renderer.
+## 9. Configuration and output files
 
-## 10. Configuration values
+Decoder settings are in `config/settings.py`:
 
-Edit `config/settings.py` to change paths or animation settings:
-
-| Setting | Current value | Meaning |
+| Setting | Default | Meaning |
 | --- | ---: | --- |
-| `LEAF_TILT_DEGREES` | 8 | Rotation magnitude for either bit direction |
-| `CANVAS_MARGIN` | 32 pixels | White safety margin around the layer canvas |
-| `FPS` | 24 | Video frame rate |
-| `FRAMES_PER_TRANSITION` | 8 | Movement frames for byte states after the first; the first state uses the extra available frames |
-| `RESET_FRAMES` | 8 | Frames used to return to neutral between bytes |
-| `HOLD_FRAMES` | 8 | Frames that hold the encoded state |
-| `VIDEO_FOURCC` | `FFV1` | Lossless video codec |
+| `FPS` | 24 | Video frames per second |
+| `HOLD_FRAMES` | 8 | Stable frames sampled at the end of each second |
+| `LEAF_TILT_DEGREES` | 8 | Rotation used for bit directions and templates |
+| `NONCE_SIZE` | 12 | AES-GCM nonce size in bytes |
+| `TAG_SIZE` | 16 | AES-GCM authentication-tag size in bytes |
+| `KEY_SIZE` | 32 | AES-256 key size in bytes |
+| `MIN_PAYLOAD_SIZE` | 28 | Minimum number of byte states for nonce and tag |
+| `BITS_PER_BYTE` | 8 | Bits classified for each payload byte |
+| `LOW_CONFIDENCE_THRESHOLD` | 0.1 | Below this normalized template gap, emit a warning |
+| `TEMPLATE_DIFFERENCE_THRESHOLD` | 2 | Minimum channel difference used to select informative template pixels |
+| `VIDEO_FPS_TOLERANCE` | 0.01 | Allowed metadata deviation when checking video FPS |
+| `DEFAULT_DECODE_VIDEO_PATH` | `output/encoded_plant.avi` | Default video to decode |
+| `DEFAULT_DECODE_KEY_PATH` | `output/encryption_key.bin` | Default AES key file |
+| `DECODED_PAYLOAD_PATH` | `output/decoded_payload.bin` | Default recovered-payload file |
 
-The video generator requires `FRAMES_PER_TRANSITION + RESET_FRAMES +
-HOLD_FRAMES == FPS`; otherwise it reports a configuration error. Keep `FPS`
-and the frame counts consistent so a byte continues to occupy one second.
-Large angles can cause nearby leaves to overlap.
+The main generated files are:
 
-The actual pivots and layer filenames are in `plant_layers/leaves.json`, not
-in `settings.py`.
-
-## 11. Generated output files
-
-Running the program creates or replaces these files:
-
-| Output | Purpose |
+| File | Contents |
 | --- | --- |
-| `output/encoded_plant.avi` | Final lossless encoded animation |
-| `output/encryption_key.bin` | Raw random AES-256 key for this run |
-| `output/encrypted_payload.bin` | Nonce, ciphertext, and authentication tag |
-| `output/debug_leaves.png` | Neutral plant with JSON pivots and leaf IDs marked |
-| `output/test_leaf_left.png`, `output/test_leaf_right.png` | First leaf tilted each way |
-| `output/test_all_counterclockwise.png` | All eight leaves tilted counter-clockwise |
-| `output/test_all_clockwise.png` | All eight leaves tilted clockwise |
-| `output/leaf_1_left.png` through `output/leaf_8_right.png` | One leaf tilted at a time |
+| `output/encoded_plant.avi` | Encoded FFV1 video |
+| `output/encryption_key.bin` | Raw AES-256 key; keep private |
+| `output/encrypted_payload.bin` | Reference nonce, ciphertext, and tag from the encoder |
+| `output/decoded_payload.bin` | Recovered payload written by the decoder |
+| `output/debug_leaves.png` and `output/test_*.png` | Encoder preview images |
 
-The visual test images are previews, not additional encryption frames. The
-final video contains only the encrypted payload states.
+## 10. Tests and validation
 
-## 12. Validation performed
-
-Run the tests from the project root:
+Running the encoder or decoder does not automatically run unit tests. Run them
+from the project root:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-The tests render all 256 possible byte values and check:
+The decoder tests check:
 
-- Every state has all eight leaf layers and eight bit directions.
-- The output has white margins on all four outer edges.
-- The pivot-center pixel for each leaf remains unchanged from the neutral
-  rendered state.
-- No two transformed leaf alpha silhouettes overlap at the configured
-  8-degree tilt.
-- The stem and leaf source arrays remain unchanged during rendering.
-- Bit 0 and bit 1 map to their configured counter-clockwise and clockwise
-  directions.
+- MSB-first conversion and nonce/ciphertext splitting.
+- Correct classification of all 256 possible byte states.
+- AES-GCM failures for a wrong key and a tampered payload.
+- A short encrypted-text video round trip in a temporary directory.
+- A clear error for a video whose frame count is not a multiple of FPS or has
+  fewer than the minimum payload states.
+- Correct classification after mild Gaussian pixel noise.
+- Reference-payload mismatch counting.
 
-These automated checks do not replace visual inspection for every possible
-display or encoder. The all-leaves previews are useful for checking the
-worst-case directions by eye.
+The existing layer-composition tests continue to check pivot stability,
+non-overlapping leaf silhouettes, white margins, and source-layer integrity.
+Tests create temporary videos and do not replace the real `output/` files.
 
-To generate the output again:
+## 11. Limitations
 
-```powershell
-python src/main.py "YOUR TEXT HERE"
-```
-
-Check `output/debug_leaves.png` if you want to inspect the pivots. Because the
-layer PNGs and JSON are supplied artwork, adjust those source assets only if a
-pivot or source layer is actually incorrect.
-
-## 13. Limitations to know
-
-- This is a visual demonstration, not a high-capacity or steganographic
-  communication system. One second represents only one encrypted byte.
-- AES-GCM encrypts and authenticates the payload, but the animation itself
-  needs a decoder to recover bit directions. A decoder is not included yet.
-- The key is stored as a raw file for this prototype. Protect it; storing it
-  beside the payload is convenient for testing but does not protect the message
-  if both files are shared.
-- Lossless FFV1 preserves small tilts but creates large files and may not play
-  in every default media player.
-- Exact run time and file size depend on hardware, OpenCV's FFV1 support,
-  artwork, and text length.
+- A decoder needs the correct AES key. Authentication will fail if the key or
+  any recovered payload byte is wrong.
+- Low-confidence warnings identify uncertain leaf classifications, but the
+  current command does not implement automatic correction or error recovery.
+- Lossless FFV1 preserves the small leaf tilts but creates large AVI files and
+  may not play in every default media player.
+- The raw key is stored as a file for this prototype. Keep it separate from
+  the video when confidentiality matters.

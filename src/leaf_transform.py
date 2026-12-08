@@ -7,7 +7,7 @@ from typing import Sequence
 import cv2
 import numpy as np
 
-from config.settings import LEAF_COUNT, LEAF_TILT_DEGREES
+from config.settings import ALPHA_MASK_THRESHOLD, LEAF_COUNT, LEAF_TILT_DEGREES
 from src.encoder import angle_for_bit
 from src.leaf_selector import PlantLayers
 
@@ -181,6 +181,26 @@ def render_plant_frame(renderer: PlantRenderer, angles: Sequence[float]) -> np.n
 
     bgr = canvas[:, :, :3] + (1.0 - canvas[:, :, 3:4])
     return (np.clip(bgr, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+
+
+def render_single_leaf_hypothesis(
+    renderer: PlantRenderer,
+    leaf_index: int,
+    angle: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Render one leaf angle and return its final-canvas alpha mask."""
+    if not 0 <= leaf_index < len(renderer.leaves):
+        raise ValueError(f"Leaf index is out of range: {leaf_index}")
+
+    angles = [0.0] * len(renderer.leaves)
+    angles[leaf_index] = angle
+    image = render_plant_frame(renderer, angles)
+
+    leaf = renderer.leaves[leaf_index]
+    warped, (left, top, right, bottom) = _warp_prepared_leaf(renderer, leaf, angle)
+    mask = np.zeros(renderer.background.shape[:2], dtype=bool)
+    mask[top:bottom, left:right] = warped[:, :, 3] > ALPHA_MASK_THRESHOLD
+    return image, mask
 
 
 def angles_for_bits(bits: Sequence[int]) -> list[float]:
